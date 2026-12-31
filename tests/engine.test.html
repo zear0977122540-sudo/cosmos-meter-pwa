@@ -1,0 +1,619 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>藍錶 Pro · 引擎單元測試 (Engine Unit Tests)</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #070a10;
+      --surface: #0f1420;
+      --border: rgba(148, 163, 184, 0.16);
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --blue: #3b82f6;
+      --green: #10b981;
+      --red: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 24px 16px 48px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans TC", sans-serif;
+    }
+    .wrap {
+      max-width: 820px;
+      margin: 0 auto;
+    }
+    h1 {
+      margin: 0 0 8px;
+      font-size: 22px;
+      color: var(--blue);
+    }
+    .summary {
+      display: flex;
+      gap: 12px;
+      flex-wrap: wrap;
+      margin: 16px 0 20px;
+      padding: 14px 16px;
+      border-radius: 12px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+    }
+    .pill {
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 13px;
+    }
+    .pill.pass { background: rgba(16, 185, 129, 0.16); color: var(--green); }
+    .pill.fail { background: rgba(239, 68, 68, 0.16); color: var(--red); }
+    .pill.total { background: rgba(59, 130, 246, 0.16); color: var(--blue); }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      overflow: hidden;
+    }
+    th, td {
+      text-align: left;
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--border);
+      font-size: 14px;
+    }
+    th {
+      color: var(--muted);
+      font-size: 12px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    tr:last-child td { border-bottom: none; }
+    .badge-pass { color: var(--green); font-weight: 700; }
+    .badge-fail { color: var(--red); font-weight: 700; }
+    .err {
+      margin-top: 4px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      color: #fca5a5;
+      white-space: pre-wrap;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>藍錶 Pro · GPS 與計費引擎單元測試</h1>
+    <div id="summary" class="summary">執行測試中...</div>
+    <table>
+      <thead>
+        <tr>
+          <th style="width: 78px;">狀態</th>
+          <th>測試項目</th>
+          <th style="width: 80px;">耗時</th>
+        </tr>
+      </thead>
+      <tbody id="results"></tbody>
+    </table>
+  </div>
+
+  <script type="module">
+    import {
+      haversineDistanceM,
+      computeLowSpeedThresholdKmh,
+      GpsNoiseFilter,
+    } from '../js/engine/gpsFilter.js';
+    import {
+      DEFAULT_SURCHARGES,
+      calculateFare,
+      isNightTime,
+      estimateRouteFare,
+    } from '../js/engine/fareCalculator.js';
+    import {
+      generateTaipeiDemoRoute,
+    } from '../js/engine/gpsSimulator.js';
+    import {
+      MeterController,
+    } from '../js/engine/meterController.js';
+
+    const DEFAULT_GPS_CONFIG = {
+      lowSpeedDistanceM: 7,
+      lowSpeedWindowSec: 2,
+      maxAccuracyM: 35,
+      medianWindowSize: 5,
+      maxJumpSpeedKmh: 180,
+      stationaryTimeoutSec: 6,
+    };
+
+    const TAIPEI_TAXI_TARIFF = {
+      id: 'taipei-taxi',
+      name: '北北基計程車',
+      region: '台北 / 新北 / 基隆',
+      category: 'taxi',
+      billingMode: 'hybrid',
+      baseFare: 85,
+      baseDistanceM: 1250,
+      stepDistanceM: 200,
+      stepDistanceFare: 5,
+      delaySpeedKmh: 5,
+      delayIntervalSec: 60,
+      delayFare: 5,
+      nightSurcharge: 20,
+      nightStartHour: 23,
+      nightEndHour: 6,
+      peakMultiplier: 1.2,
+      springFestivalSurcharge: 30,
+      stagedTiers: [],
+      baiHui: {
+        enabled: false,
+        fixedRebate: 0,
+        roundToHundred: false,
+        minFareForRebate: 200,
+      },
+      isBuiltIn: true,
+    };
+
+    const DESIGNATED_DRIVER_TARIFF = {
+      id: 'designated-driver',
+      name: '代駕標準錶',
+      region: '全台適用',
+      category: 'designated_driver',
+      billingMode: 'hybrid',
+      baseFare: 350,
+      baseDistanceM: 10000,
+      stepDistanceM: 1000,
+      stepDistanceFare: 50,
+      delaySpeedKmh: 5,
+      delayIntervalSec: 180,
+      delayFare: 50,
+      nightSurcharge: 100,
+      nightStartHour: 23,
+      nightEndHour: 6,
+      peakMultiplier: 1.0,
+      springFestivalSurcharge: 100,
+      stagedTiers: [
+        { afterKm: 30, extraPerKm: 10 },
+        { afterKm: 50, extraPerKm: 20 },
+      ],
+      baiHui: {
+        enabled: false,
+        fixedRebate: 0,
+        roundToHundred: false,
+        minFareForRebate: 500,
+      },
+      isBuiltIn: true,
+    };
+
+    const BAIHUI_TARIFF = {
+      ...TAIPEI_TAXI_TARIFF,
+      id: 'airport-baihui',
+      name: '機場/包車百回錶',
+      category: 'custom',
+      baseFare: 100,
+      baiHui: {
+        enabled: true,
+        fixedRebate: 50,
+        roundToHundred: true,
+        minFareForRebate: 300,
+      },
+    };
+
+    function assert(condition, message) {
+      if (!condition) {
+        throw new Error(message || 'Assertion failed');
+      }
+    }
+
+    function assertEqual(actual, expected, label) {
+      if (actual !== expected) {
+        throw new Error(`${label || 'Expected equal'}: got ${JSON.stringify(actual)}, expected ${JSON.stringify(expected)}`);
+      }
+    }
+
+    const tests = [
+      {
+        name: 'gpsFilter: Haversine distance accuracy (Taipei Main Station -> Taipei 101)',
+        fn() {
+          assertEqual(haversineDistanceM(25.0478, 121.517, 25.0478, 121.517), 0, 'identical points');
+          const distM = haversineDistanceM(25.0478, 121.517, 25.0339, 121.5645);
+          assert(distM > 4950 && distM < 5150, `Expected ~5030m, got ${distM}`);
+          const dLatM = haversineDistanceM(25.0, 121.5, 25.001, 121.5);
+          assert(Math.abs(dLatM - 111.19) < 0.6, `Expected ~111.19m, got ${dLatM}`);
+        },
+      },
+      {
+        name: 'gpsFilter: Low-speed verification threshold (7m / 2s = 12.6 km/h)',
+        fn() {
+          assertEqual(computeLowSpeedThresholdKmh(7, 2), 12.6, '7m / 2s');
+          assertEqual(computeLowSpeedThresholdKmh(4, 2), 7.2, '4m / 2s');
+          assertEqual(computeLowSpeedThresholdKmh(8, 2), 14.4, '8m / 2s');
+          assertEqual(computeLowSpeedThresholdKmh(0, 2), 0, '0m / 2s');
+          assertEqual(computeLowSpeedThresholdKmh(7, 0), 0, '7m / 0s');
+        },
+      },
+      {
+        name: 'gpsFilter: Rejects low-accuracy fixes (> maxAccuracyM)',
+        fn() {
+          const filter = new GpsNoiseFilter(DEFAULT_GPS_CONFIG);
+          const bad = filter.process({
+            lat: 25.0478,
+            lng: 121.517,
+            timestamp: 1000,
+            accuracy: 50,
+          });
+          assertEqual(bad.accepted, false, 'accepted');
+          assertEqual(bad.reason, 'low_accuracy', 'reason');
+          assertEqual(bad.deltaDistanceM, 0, 'deltaDistanceM');
+        },
+      },
+      {
+        name: 'gpsFilter: 40s stationary GPS drift jitter adds exactly 0m phantom mileage',
+        fn() {
+          const filter = new GpsNoiseFilter(DEFAULT_GPS_CONFIG);
+          const baseLat = 25.0478;
+          const baseLng = 121.517;
+          let totalDistanceM = 0;
+
+          for (let sec = 0; sec < 40; sec++) {
+            const angle = sec * 1.7;
+            const offsetM = 2.8 * Math.sin(sec * 0.9);
+            const lat = baseLat + (offsetM * Math.cos(angle)) / 111320;
+            const lng =
+              baseLng +
+              (offsetM * Math.sin(angle)) / (111320 * Math.cos((baseLat * Math.PI) / 180));
+
+            const res = filter.process({
+              lat,
+              lng,
+              timestamp: 1700000000000 + sec * 1000,
+              accuracy: 10,
+            });
+
+            assertEqual(res.accepted, true, `sec ${sec} accepted`);
+            totalDistanceM += res.deltaDistanceM;
+            if (sec >= DEFAULT_GPS_CONFIG.stationaryTimeoutSec) {
+              assertEqual(res.isMoving, false, `sec ${sec} isMoving`);
+              assertEqual(res.speedKmh, 0, `sec ${sec} speedKmh`);
+            }
+          }
+          assertEqual(totalDistanceM, 0, 'total stationary phantom distance');
+        },
+      },
+      {
+        name: 'gpsFilter: Rejects teleport spikes (> maxJumpSpeedKmh) without polluting route',
+        fn() {
+          const filter = new GpsNoiseFilter(DEFAULT_GPS_CONFIG);
+          const t0 = 1700000000000;
+
+          assertEqual(
+            filter.process({ lat: 25.0478, lng: 121.517, timestamp: t0, accuracy: 8 }).accepted,
+            true,
+            'initial fix'
+          );
+
+          const spike = filter.process({
+            lat: 25.075,
+            lng: 121.517,
+            timestamp: t0 + 1000,
+            accuracy: 10,
+          });
+          assertEqual(spike.accepted, false, 'spike accepted');
+          assertEqual(spike.reason, 'teleport_spike', 'spike reason');
+          assertEqual(spike.deltaDistanceM, 0, 'spike deltaDistanceM');
+
+          const normal = filter.process({
+            lat: 25.0478 + 10 / 111320,
+            lng: 121.517,
+            timestamp: t0 + 2000,
+            accuracy: 8,
+          });
+          assertEqual(normal.accepted, true, 'post-spike normal fix');
+        },
+      },
+      {
+        name: 'gpsFilter: Accurate mileage during steady 36 km/h (10 m/s) driving',
+        fn() {
+          const filter = new GpsNoiseFilter(DEFAULT_GPS_CONFIG);
+          const startLat = 25.04;
+          const startLng = 121.52;
+          const t0 = 1700000000000;
+          let totalDistanceM = 0;
+
+          for (let sec = 0; sec <= 30; sec++) {
+            const lat = startLat + (sec * 10) / 111320;
+            const res = filter.process({
+              lat,
+              lng: startLng,
+              timestamp: t0 + sec * 1000,
+              accuracy: 7,
+            });
+            assertEqual(res.accepted, true, `sec ${sec}`);
+            totalDistanceM += res.deltaDistanceM;
+          }
+          assert(totalDistanceM > 265 && totalDistanceM < 305, `Expected 265..305m, got ${totalDistanceM}`);
+        },
+      },
+      {
+        name: 'fareCalculator: Taipei taxi hybrid fare (base 85/1.25km, +5/200m, +5/60s)',
+        fn() {
+          const baseOnly = calculateFare({
+            tariff: TAIPEI_TAXI_TARIFF,
+            distanceM: 1250,
+            waitingSec: 59,
+            elapsedSec: 180,
+            surcharges: DEFAULT_SURCHARGES,
+          });
+          assertEqual(baseOnly.finalFare, 85, 'baseOnly finalFare');
+
+          const ride = calculateFare({
+            tariff: TAIPEI_TAXI_TARIFF,
+            distanceM: 3250,
+            waitingSec: 180,
+            elapsedSec: 600,
+            surcharges: DEFAULT_SURCHARGES,
+          });
+          assertEqual(ride.baseFare, 85, 'baseFare');
+          assertEqual(ride.distanceFare, 50, 'distanceFare');
+          assertEqual(ride.delayFare, 15, 'delayFare');
+          assertEqual(ride.finalFare, 150, 'finalFare');
+        },
+      },
+      {
+        name: 'fareCalculator: Distance-only & time-only billing modes',
+        fn() {
+          const distRes = calculateFare({
+            tariff: { ...TAIPEI_TAXI_TARIFF, billingMode: 'distance' },
+            distanceM: 2250,
+            waitingSec: 300,
+            elapsedSec: 600,
+            surcharges: DEFAULT_SURCHARGES,
+          });
+          assertEqual(distRes.distanceFare, 25, 'distance mode distanceFare');
+          assertEqual(distRes.delayFare, 0, 'distance mode delayFare');
+          assertEqual(distRes.finalFare, 110, 'distance mode finalFare');
+
+          const timeRes = calculateFare({
+            tariff: {
+              ...TAIPEI_TAXI_TARIFF,
+              billingMode: 'time',
+              baseFare: 100,
+              delayIntervalSec: 60,
+              delayFare: 10,
+            },
+            distanceM: 5000,
+            waitingSec: 0,
+            elapsedSec: 600,
+            surcharges: DEFAULT_SURCHARGES,
+          });
+          assertEqual(timeRes.distanceFare, 0, 'time mode distanceFare');
+          assertEqual(timeRes.delayFare, 100, 'time mode delayFare');
+          assertEqual(timeRes.finalFare, 200, 'time mode finalFare');
+        },
+      },
+      {
+        name: 'fareCalculator: Night, peak multiplier, spring festival & extra fee surcharges',
+        fn() {
+          const res = calculateFare({
+            tariff: TAIPEI_TAXI_TARIFF,
+            distanceM: 2250,
+            waitingSec: 120,
+            elapsedSec: 400,
+            surcharges: {
+              night: true,
+              peak: true,
+              springFestival: true,
+              baiHui: false,
+              extraFee: 40,
+              extraFeeNote: '過路費',
+            },
+          });
+          assertEqual(res.peakExtra, 24, 'peakExtra');
+          assertEqual(res.nightFare, 20, 'nightFare');
+          assertEqual(res.springFestivalFare, 30, 'springFestivalFare');
+          assertEqual(res.extraFee, 40, 'extraFee');
+          assertEqual(res.finalFare, 234, 'finalFare');
+        },
+      },
+      {
+        name: 'fareCalculator: Progressive staged tiers for long-distance designated driver',
+        fn() {
+          const res = calculateFare({
+            tariff: DESIGNATED_DRIVER_TARIFF,
+            distanceM: 55000,
+            waitingSec: 0,
+            elapsedSec: 3600,
+            surcharges: DEFAULT_SURCHARGES,
+          });
+          assertEqual(res.baseFare, 350, 'baseFare');
+          assertEqual(res.distanceFare, 2250, 'distanceFare');
+          assertEqual(res.stagedFare, 300, 'stagedFare');
+          assertEqual(res.finalFare, 2900, 'finalFare');
+        },
+      },
+      {
+        name: 'fareCalculator: 百回機制 (Bai-Hui rebate) with minFareForRebate & roundToHundred',
+        fn() {
+          const surcharges = { ...DEFAULT_SURCHARGES, baiHui: true };
+          const belowMin = calculateFare({
+            tariff: BAIHUI_TARIFF,
+            distanceM: 1250 + 36 * 200,
+            waitingSec: 0,
+            elapsedSec: 600,
+            surcharges,
+          });
+          assertEqual(belowMin.subtotal, 280, 'belowMin subtotal');
+          assertEqual(belowMin.baiHuiRebate, 0, 'belowMin baiHuiRebate');
+          assertEqual(belowMin.finalFare, 280, 'belowMin finalFare');
+
+          const aboveMin = calculateFare({
+            tariff: BAIHUI_TARIFF,
+            distanceM: 1250 + 57 * 200,
+            waitingSec: 0,
+            elapsedSec: 900,
+            surcharges,
+          });
+          assertEqual(aboveMin.subtotal, 385, 'aboveMin subtotal');
+          assertEqual(aboveMin.baiHuiRebate, 85, 'aboveMin baiHuiRebate');
+          assertEqual(aboveMin.finalFare, 300, 'aboveMin finalFare');
+        },
+      },
+      {
+        name: 'fareCalculator: Overnight isNightTime window (23:00 - 06:00)',
+        fn() {
+          assertEqual(isNightTime(new Date(2026, 2, 1, 22, 59), 23, 6), false, '22:59');
+          assertEqual(isNightTime(new Date(2026, 2, 1, 23, 0), 23, 6), true, '23:00');
+          assertEqual(isNightTime(new Date(2026, 2, 1, 2, 30), 23, 6), true, '02:30');
+          assertEqual(isNightTime(new Date(2026, 2, 1, 5, 59), 23, 6), true, '05:59');
+          assertEqual(isNightTime(new Date(2026, 2, 1, 6, 0), 23, 6), false, '06:00');
+        },
+      },
+      {
+        name: 'fareCalculator: estimateRouteFare for DispatchView (5.5km / 18min Taipei)',
+        fn() {
+          const est = estimateRouteFare(TAIPEI_TAXI_TARIFF, 5.5, 18, DEFAULT_SURCHARGES);
+          assertEqual(est.distanceFare, 105, 'distanceFare');
+          assert(est.delayFare >= 10, `Expected delayFare >= 10, got ${est.delayFare}`);
+          assert(est.finalFare >= 200 && est.finalFare <= 225, `Expected 200..225, got ${est.finalFare}`);
+        },
+      },
+      {
+        name: 'gpsSimulator: Full Taipei demo route + GpsNoiseFilter integration & red-light drift = 0m',
+        fn() {
+          const route = generateTaipeiDemoRoute({
+            startTimestamp: 1700000000000,
+            stepSec: 1,
+            seed: 42,
+          });
+          assert(route.length > 400, `Expected >400 fixes, got ${route.length}`);
+
+          const phases = new Set(route.map((p) => p.phase));
+          assert(phases.has('cruising'), 'missing cruising phase');
+          assert(phases.has('red_light'), 'missing red_light phase');
+          assert(phases.has('slow_traffic'), 'missing slow_traffic phase');
+          assert(phases.has('burst'), 'missing burst phase');
+
+          const filter = new GpsNoiseFilter(DEFAULT_GPS_CONFIG);
+          let totalDistanceM = 0;
+          let redLightSettledPhantomM = 0;
+          let consecutiveRedLightTicks = 0;
+          let waitingSec = 0;
+
+          for (const fix of route) {
+            if (fix.phase === 'red_light') {
+              consecutiveRedLightTicks += 1;
+            } else {
+              consecutiveRedLightTicks = 0;
+            }
+            const res = filter.process(fix);
+            if (res.accepted) {
+              totalDistanceM += res.deltaDistanceM;
+              if (consecutiveRedLightTicks >= DEFAULT_GPS_CONFIG.medianWindowSize) {
+                redLightSettledPhantomM += res.deltaDistanceM;
+              }
+              if (res.speedKmh < TAIPEI_TAXI_TARIFF.delaySpeedKmh) {
+                waitingSec += 1;
+              }
+            }
+          }
+
+          assert(totalDistanceM > 5000 && totalDistanceM < 6500, `Expected 5000..6500m, got ${totalDistanceM}`);
+          assertEqual(redLightSettledPhantomM, 0, 'settled red-light phantom distance');
+          assert(waitingSec >= 60, `Expected waitingSec >= 60, got ${waitingSec}`);
+        },
+      },
+      {
+        name: 'meterController: Lifecycle, surcharges, extra fee & buildTripRecord',
+        fn() {
+          const ctrl = new MeterController({
+            tariff: TAIPEI_TAXI_TARIFF,
+            gpsConfig: DEFAULT_GPS_CONFIG,
+            soundEnabled: false,
+            wakeLockEnabled: false,
+          });
+
+          let notifications = 0;
+          const unsub = ctrl.subscribe(() => {
+            notifications += 1;
+          });
+
+          assertEqual(ctrl.getState().status, 'idle', 'initial status');
+          assertEqual(ctrl.getState().activeTariffId, 'taipei-taxi', 'initial tariff');
+
+          ctrl.setExtraFee(50, '機場過路費');
+          assertEqual(ctrl.getState().surcharges.extraFee, 50, 'extraFee');
+          assertEqual(ctrl.getState().surcharges.extraFeeNote, '機場過路費', 'extraFeeNote');
+
+          ctrl.startSimulation(5);
+          assertEqual(ctrl.getState().status, 'running', 'sim running');
+          assertEqual(ctrl.getState().isSimulating, true, 'isSimulating');
+
+          ctrl.pause();
+          assertEqual(ctrl.getState().status, 'paused', 'paused');
+
+          ctrl.resume();
+          assertEqual(ctrl.getState().status, 'running', 'resumed');
+
+          ctrl.finish();
+          assertEqual(ctrl.getState().status, 'finished', 'finished');
+
+          const record = ctrl.buildTripRecord({ note: '測試備註', plateNumber: 'TDA-8888' });
+          assertEqual(record.source, 'meter', 'record source');
+          assertEqual(record.tariffId, 'taipei-taxi', 'record tariffId');
+          assertEqual(record.note, '測試備註', 'record note');
+          assertEqual(record.plateNumber, 'TDA-8888', 'record plateNumber');
+          assert(notifications >= 5, `Expected >= 5 subscriber notifications, got ${notifications}`);
+
+          ctrl.reset();
+          assertEqual(ctrl.getState().status, 'idle', 'reset to idle');
+
+          unsub();
+          ctrl.destroy();
+        },
+      },
+    ];
+
+    const tbody = document.getElementById('results');
+    const summaryEl = document.getElementById('summary');
+
+    let passed = 0;
+    let failed = 0;
+    const failures = [];
+
+    for (const t of tests) {
+      const start = performance.now();
+      const tr = document.createElement('tr');
+      try {
+        await t.fn();
+        passed += 1;
+        const ms = (performance.now() - start).toFixed(1);
+        tr.innerHTML = `<td class="badge-pass">PASS</td><td>${t.name}</td><td>${ms} ms</td>`;
+      } catch (err) {
+        failed += 1;
+        const ms = (performance.now() - start).toFixed(1);
+        const msg = err && err.message ? err.message : String(err);
+        failures.push({ name: t.name, error: msg });
+        tr.innerHTML = `<td class="badge-fail">FAIL</td><td>${t.name}<div class="err">${msg.replace(/</g, '&lt;')}</div></td><td>${ms} ms</td>`;
+      }
+      tbody.appendChild(tr);
+    }
+
+    summaryEl.innerHTML = `
+      <span class="pill total">總計：${tests.length}</span>
+      <span class="pill pass">通過：${passed}</span>
+      <span class="pill fail">失敗：${failed}</span>
+    `;
+
+    window.__TEST_RESULTS__ = {
+      done: true,
+      passed,
+      failed,
+      total: tests.length,
+      failures,
+    };
+  </script>
+</body>
+</html>
